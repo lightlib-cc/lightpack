@@ -97,10 +97,10 @@ jobs:
       # AddressSanitizer's runtime has trouble when the kernel places
       # mappings with more than 28 random bits, as the aarch64 runners'
       # does: clang 18's runs itself again without them. This prints how
-      # many there are, then lowers them.
+      # many there are, which only root may read, then lowers them.
       - name: Fewer random bits for AddressSanitizer
         run: |
-          sysctl vm.mmap_rnd_bits
+          sudo sysctl vm.mmap_rnd_bits
           sudo sysctl -w vm.mmap_rnd_bits=28
       - name: Build
         run: |
