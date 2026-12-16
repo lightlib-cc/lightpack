@@ -24,8 +24,11 @@
  *            of exactly its size, and the state a block of its own, so
  *            ASan stops a read or a write past any of them. The step whose
  *            piece ends the input marks it last; with the shape's late
- *            mark, that step and each after it marks it or not at random,
- *            but a step after one that made no progress always marks it.
+ *            mark, that step and each after it whose piece ends the input
+ *            marks it or not at random, but a step after one that made no
+ *            progress always marks it. So the pieces keep to the end the
+ *            first mark put: each is of the input left, and only one that
+ *            reaches the end is marked.
  *   whole    lpk_inflate_step once, from lpk_inflate_start, with all the
  *            input marked last and room for one byte more than the pieces
  *            gave.
@@ -40,6 +43,18 @@
  * nothing is given at least a byte of what it needs, so the steps are
  * bounded: at most 2 (input + output) + 16 (STEP_BOUND), past which a step
  * made no progress it should have.
+ *
+ * Steps that would move the end are tried too. In pieces, after a step
+ * once the end is marked and while the stream goes on, a quarter of the
+ * time and at most four times in a decoding, by draws of their own from
+ * its seed, a copy of the state is given a step that stream.h says fails
+ * with LC_ERR_INVAL: a byte or more past the end, marked or not, or a mark
+ * short of it, no input and NULL among them. Its input and room are
+ * blocks that ASan forbids any access to. It must keep the contract, which
+ * for it is to fail with nothing consumed or produced, the totals as they
+ * were and error_offset 0, write nothing to its room, and leave the copy
+ * failed: two more steps, as after any end, say the same and do nothing.
+ * The decoding goes on from the state, which the copy shares nothing with.
  *
  * Then the first three must agree:
  *
@@ -351,7 +366,7 @@ static stream_step take_step(lpk_inflate_state *s, const uint8_t *in, size_t giv
 
 /* What the checks need to know of the input decoded with options. */
 static stream_contract contract_of(const lpk_inflate_options *options) {
-    return (stream_contract){ .input_size = input.size, .max_output = options->max_output,
+    return (stream_contract){ .max_output = options->max_output,
                               .takes_all = input.gzip && !options->one_member };
 }
 
@@ -380,6 +395,48 @@ static void check_after_end(const char *way, size_t step, lpk_inflate_state *s, 
     free(out);
 }
 
+/*
+ * After step, on a copy of the state s and of its contract, whose end of
+ * the input is marked, a step that would move that end, drawn from random,
+ * as the comment at the top says.
+ */
+static void check_moves_the_end(size_t step, const lpk_inflate_state *s, const stream_contract *contract,
+                                const lpk_inflate_options *options, uint64_t *random) {
+    static const char way[] = "in pieces, a step that would move the end, on a copy of the state";
+    lpk_inflate_state *copy = block(sizeof *copy, false);
+    memcpy(copy, s, sizeof *copy);
+    stream_contract c = *contract;
+    size_t left = (size_t)(c.end - c.input_total);
+    /* Past the end, not marked or marked; or, with input left, a mark
+     * short of it. */
+    uint64_t kind = next_random(random) % (left > 0 ? 3 : 2);
+    size_t n = kind < 2 ? left + 1 + (next_random(random) & 1 ? 0 : (size_t)(next_random(random) % 4096))
+                        : (size_t)(next_random(random) % left);
+    bool last = kind > 0;
+    size_t room = (size_t)(next_random(random) % 65);
+    uint8_t *in = block(n, next_random(random) & 1), *out = block(room, false);
+    if (n > 0) {
+        size_t from_stream = n < left ? n : left;
+        memcpy(in, input.stream + c.input_total, from_stream);
+        memset(in + from_stream, 0, n - from_stream);
+    }
+    if (room > 0) memset(out, 0xa5, room);
+    ASAN_POISON_MEMORY_REGION(in, n);
+    ASAN_POISON_MEMORY_REGION(out, room);
+    stream_step did = take_step(copy, in, n, last, out, room);
+    ASAN_UNPOISON_MEMORY_REGION(in, n);
+    ASAN_UNPOISON_MEMORY_REGION(out, room);
+    const char *what = stream_contract_check(&c, &did);
+    if (what == NULL && did.result.error != LC_ERR_INVAL) what = "a step that would move the end did not fail";
+    for (size_t i = 0; i < room && what == NULL; i++)
+        if (out[i] != 0xa5) what = "a step that would move the end wrote to its room";
+    if (what != NULL) broken(way, step + 1, what, &did, options);
+    check_after_end(way, step + 1, copy, &c, options);
+    free(in);
+    free(out);
+    free(copy);
+}
+
 /* What the last step of a decoding came to. */
 static enum outcome outcome_of(lc_result r) {
     return r.error == 0 ? DECODED : r.error == LC_ERR_FBIG ? LIMITED : FAILED;
@@ -395,6 +452,10 @@ static decoding decode_pieces(uint64_t seed, const lpk_inflate_options *options)
     unsigned in_class = (input.shape >> 1) & 7, room_class = (input.shape >> 4) & 7;
     bool late_mark = input.shape & 0x80;
     uint64_t random = seed;
+    /* The draws of the steps that would move the end, apart from the
+     * pieces'. */
+    uint64_t moving = seed ^ 0x6d6f7665732d656eu;
+    unsigned moves = 0;
     size_t at = 0;
     bool marked = false, stalled = false;
     lc_result r;
@@ -422,6 +483,10 @@ static decoding decode_pieces(uint64_t seed, const lpk_inflate_options *options)
         free(out);
         if (r.error != 0 || r.value == LPK_DONE) break;
         if (d.out.size > OUTPUT_BOUND) break;
+        if (contract.marked && moves < 4 && next_random(&moving) % 4 == 0) {
+            check_moves_the_end(d.steps, s, &contract, options, &moving);
+            moves++;
+        }
         /* STEP_BOUND: after a step with no progress, the next is given at
          * least a byte of input and of room, or the mark, so each pair of
          * steps consumes or produces a byte or ends. */

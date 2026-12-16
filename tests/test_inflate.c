@@ -111,11 +111,16 @@ static uint8_t *guarded(size_t size, bool at_end) {
     return at_end ? area + page + pages * page - size : area + page;
 }
 
-/* A page that no byte may be read from or written to. */
-static uint8_t *no_access_page(void) {
-    uint8_t *p = lc_kernel_map_memory(NULL, page_size(), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+/* size bytes that no byte may be read from or written to, in pages of
+ * their own, one at least, or NULL. */
+static uint8_t *no_access(size_t size) {
+    size_t page = page_size(), pages = size > page ? (size + page - 1) / page : 1;
+    uint8_t *p = lc_kernel_map_memory(NULL, pages * page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     return p == MAP_FAILED ? NULL : p;
 }
+
+/* A page that no byte may be read from or written to. */
+static uint8_t *no_access_page(void) { return no_access(page_size()); }
 
 /* --- The driver --- */
 
@@ -195,7 +200,7 @@ static decoding decode_with(lpk_inflate_state *s, const lpk_inflate_options *opt
                             uint64_t *random) {
     decoding d = { lc_ok(0), 0, 0, 0, false, false };
     stream_contract contract = {
-        .input_size = in_size, .max_output = options->max_output,
+        .max_output = options->max_output,
         .takes_all = options->format == LPK_INFLATE_GZIP && !options->one_member,
     };
     dirty(s);
@@ -1366,13 +1371,128 @@ static void test_after_the_end_and_an_error(void) {
     }
 }
 
+/* The steps of one decoding, given one at a time: the contract they are
+ * held to, the input consumed and the output produced. */
+typedef struct {
+    stream_contract contract;
+    size_t at;
+    size_t made;
+} one_by_one;
+
+/* Begin format in state, with no limit and every member of gzip, for
+ * steps given one at a time. */
+static one_by_one begin(lpk_inflate_format format) {
+    start(&state, format);
+    return (one_by_one){ .contract = { .max_output = LPK_UNLIMITED, .takes_all = format == LPK_INFLATE_GZIP } };
+}
+
+/* What a step said, for a FAIL line. */
+static const char *said(lc_result r) {
+    if (r.error != 0) return lc_error_name(r.error);
+    return r.value == LPK_NEEDS_INPUT ? "LPK_NEEDS_INPUT"
+           : r.value == LPK_NEEDS_ROOM ? "LPK_NEEDS_ROOM"
+           : r.value == LPK_DONE      ? "LPK_DONE"
+                                      : "no status";
+}
+
+/* What step_says takes for any lpk_status: no error. */
+#define ANY_STATUS 0
+
 /*
- * The last mark says where the stream's input ends, for the steps after
- * its own: a fixture given whole and marked, into room for 100 bytes,
- * needs room; the rest given a byte at a time, not marked, then needs
- * input until its last byte, and ends with it. Cut short by 3 bytes, the
- * same fails at its end, where the mark said the input ends, with no
- * further mark. A later mark moves the end.
+ * The next step of t: n bytes at in, marked last or not, into space bytes
+ * at out. It is held to stream.h's contract, which takes the end of the
+ * input from the first mark, and must say want: an lpk_status, any of them
+ * for ANY_STATUS, or for want below 0 the error -want. Returns whether
+ * both held, after a FAIL line that says what did not.
+ */
+static bool step_says(const char *file, int line, const char *what, one_by_one *t, const uint8_t *in, size_t n,
+                      bool last, uint8_t *out, size_t space, int64_t want) {
+    stream_step did = take_step(&state, in, n, last, out, space);
+    const char *broken = stream_contract_check(&t->contract, &did);
+    t->at += did.consumed;
+    t->made += did.produced;
+    bool right = want < 0 ? did.result.error == -want
+                 : did.result.error == 0 && (want == ANY_STATUS || did.result.value == want);
+    if (broken == NULL && right) return true;
+    _test_fail_start(file, line, what);
+    _test_print_text(": ");
+    if (broken != NULL) {
+        _test_print_text(broken);
+    } else {
+        _test_print_text(said(did.result));
+        _test_print_text(", not ");
+        _test_print_text(want < 0 ? lc_error_name((int32_t)-want) : want == ANY_STATUS ? "a status"
+                                                                    : said(lc_ok(want)));
+    }
+    _test_print_text("\n");
+    return false;
+}
+
+#define STEP_SAYS(what, t, in, n, last, out, space, want) \
+    step_says(__FILE__, __LINE__, (what), (t), (in), (n), (last), (out), (space), (want))
+
+/*
+ * A step of t that would move the end of the input its first mark put: n
+ * bytes at in, marked last or not, into space bytes at out. It fails with
+ * LC_ERR_INVAL before it reads or writes a byte: it consumes and produces
+ * nothing, the totals stay as they were and error_offset 0, as the
+ * contract checks, and when room_seen, out is as it was. The state has
+ * then failed: a step of the input left up to the end, at rest, marked,
+ * which would have been right, says the same and does nothing. Returns
+ * whether all held.
+ */
+static bool check_moves_the_end(const char *file, int line, const char *what, one_by_one *t, const uint8_t *in,
+                                size_t n, bool last, uint8_t *out, size_t space, bool room_seen,
+                                const uint8_t *rest) {
+    if (room_seen) lc_bytes_fill(out, 0xa5, space);
+    if (!step_says(file, line, what, t, in, n, last, out, space, -LC_ERR_INVAL)) return false;
+    for (size_t i = 0; room_seen && i < space; i++) {
+        if (out[i] != 0xa5) {
+            _test_fail_start(file, line, what);
+            _test_print_text(": LC_ERR_INVAL, and the step wrote to its room\n");
+            return false;
+        }
+    }
+    stream_step again = take_step(&state, rest, (size_t)(t->contract.end - t->at), true, out, space);
+    const char *broken = stream_contract_check_after_end(&t->contract, &again);
+    if (broken == NULL) return true;
+    _test_fail_start(file, line, what);
+    _test_print_text(": then the rest, marked: ");
+    _test_print_text(broken);
+    _test_print_text("\n");
+    return false;
+}
+
+#define CHECK_MOVES_THE_END(what, t, in, n, last, out, space, room_seen, rest) \
+    check_moves_the_end(__FILE__, __LINE__, (what), (t), (in), (n), (last), (out), (space), (room_seen), (rest))
+
+/*
+ * The first mark says where the stream's input ends, for the steps after
+ * its own. They take the rest of the input up to there, in pieces of any
+ * size, marked again only where a piece reaches it, and nothing past it.
+ *
+ * A fixture given whole and marked, into room for 100 bytes, needs room;
+ * the rest given a byte at a time, not marked, then needs input until its
+ * last byte, and ends with it. Cut short by 3 bytes, the same fails at its
+ * end, where the mark said the input ends, with no further mark.
+ *
+ * The fixture but its trailer, marked, into room for 100 bytes, needs
+ * room. Then a step that would move the end fails with LC_ERR_INVAL, and
+ * fails the stream, reading and writing nothing: the rest and a byte
+ * more, marked or not; the rest but a byte, marked; no input, marked, NULL
+ * or not. Each is given its own input and room, then input and room in
+ * pages that no byte of may be touched. Steps that keep to the end go on
+ * decoding: no input, not marked, NULL or not; then the rest in pieces of
+ * 1000 bytes, which need input, and the last of them, marked again, fails
+ * where the trailer was cut, at the end.
+ *
+ * A raw stream of 4 bytes, a literal of 9 bits, a match of 258 bytes and
+ * the end of its block, whose code is in the byte that ends the match's,
+ * is all consumed by a step into a byte of room. Steps of no input, NULL
+ * or not, then mark the end where the input consumed is, and mark it
+ * again, and the stream ends with the last; a step of a byte more fails,
+ * marked or not. A mark with no input of a fixture all consumed, not
+ * marked, ends it.
  */
 static void test_last_input_marks_where_the_input_ends(void) {
     blob b = fixture("gzip-6.gz");
@@ -1402,37 +1522,88 @@ static void test_last_input_marks_where_the_input_ends(void) {
         }
     }
 
-    /* A later mark moves the end: the fixture but its trailer, marked,
-     * needs room, and so does the rest, marked; then up to the middle of
-     * the trailer, past the first mark but not the second, not marked,
-     * needs input, and the last 4 bytes end it. */
-    start(&state, LPK_INFLATE_GZIP);
-    size_t consumed = 0, produced = 0;
-    lc_result r = lpk_inflate_step(&state, b.data, b.size - 8, true, room, 100, &consumed, &produced);
-    TEST_REQUIRE(r.error == 0 && r.value == LPK_NEEDS_ROOM);
-    size_t at = consumed, made = produced;
-    r = lpk_inflate_step(&state, b.data + at, b.size - at, true, room + made, 100, &consumed, &produced);
-    TEST_REQUIRE(r.error == 0 && r.value == LPK_NEEDS_ROOM);
-    at += consumed;
-    made += produced;
-    r = lpk_inflate_step(&state, b.data + at, b.size - 4 - at, false, room + made, sizeof room - made, &consumed,
-                        &produced);
-    TEST_ASSERT(r.error == 0 && r.value == LPK_NEEDS_INPUT);
-    at += consumed;
-    made += produced;
-    r = lpk_inflate_step(&state, b.data + at, 4, false, room + made, sizeof room - made, &consumed, &produced);
-    TEST_ASSERT(r.error == 0 && r.value == LPK_DONE);
-    TEST_ASSERT_EQ(at + consumed, b.size);
-    TEST_ASSERT_EQ(made + produced, (size_t)45056);
+    /* The fixture but its trailer, marked; then each step that would move
+     * the end, with input and room of its own, and if that held, with
+     * input and room that may not be touched. */
+    static const char *const moves[] = {
+        "the rest and a byte more, not marked", "the rest and a byte more, marked",
+        "the rest but a byte, marked", "no input, marked", "no input, NULL, marked",
+    };
+    size_t end = b.size - 8;
+    uint8_t *untouchable_in = no_access(b.size), *untouchable_out = no_access(100);
+    TEST_REQUIRE(untouchable_in != NULL && untouchable_out != NULL);
+    for (size_t kind = 0; kind < sizeof moves / sizeof moves[0]; kind++) {
+        for (int own = 1; own >= 0; own--) {
+            one_by_one t = begin(LPK_INFLATE_GZIP);
+            TEST_REQUIRE(STEP_SAYS("the fixture but its trailer, marked", &t, b.data, end, true, room, 100,
+                                   LPK_NEEDS_ROOM));
+            size_t left = end - t.at;
+            TEST_REQUIRE(left > 1);
+            size_t n = kind < 2 ? left + 1 : kind == 2 ? left - 1 : 0;
+            const uint8_t *in = kind == 4 ? NULL : own ? b.data + t.at : untouchable_in;
+            uint8_t *out = own ? room + t.made : untouchable_out;
+            if (!CHECK_MOVES_THE_END(moves[kind], &t, in, n, kind != 0, out, 100, own,
+                                     own ? b.data + t.at : untouchable_in))
+                break;
+        }
+    }
 
-    /* A mark with no bytes puts the end where the input is. */
-    start(&state, LPK_INFLATE_GZIP);
-    r = lpk_inflate_step(&state, b.data, b.size, false, room, sizeof room, &consumed, &produced);
-    TEST_REQUIRE(r.error == 0 && r.value == LPK_NEEDS_INPUT && consumed == b.size);
-    r = lpk_inflate_step(&state, NULL, 0, false, room, sizeof room, &consumed, &produced);
-    TEST_ASSERT(r.error == 0 && r.value == LPK_NEEDS_INPUT);
-    r = lpk_inflate_step(&state, NULL, 0, true, room, sizeof room, &consumed, &produced);
-    TEST_ASSERT(r.error == 0 && r.value == LPK_DONE);
+    /* Steps that keep to the end. */
+    one_by_one t = begin(LPK_INFLATE_GZIP);
+    TEST_REQUIRE(STEP_SAYS("the fixture but its trailer, marked", &t, b.data, end, true, room, 100,
+                           LPK_NEEDS_ROOM));
+    TEST_ASSERT(STEP_SAYS("no input, not marked", &t, b.data + t.at, 0, false, room + t.made, 100, ANY_STATUS));
+    TEST_ASSERT(STEP_SAYS("no input, NULL, not marked", &t, NULL, 0, false, room + t.made, 100, ANY_STATUS));
+    while (t.at < end) {
+        size_t n = end - t.at < 1000 ? end - t.at : 1000;
+        bool last = t.at + n == end;
+        if (!STEP_SAYS("the rest in pieces of 1000 bytes, the last marked again", &t, b.data + t.at, n, last,
+                       room + t.made, sizeof room - t.made, last ? -LC_ERR_BADMSG : LPK_NEEDS_INPUT))
+            break;
+    }
+    TEST_ASSERT_EQ(t.at, end);
+    TEST_ASSERT_EQ(state.error_offset, (uint64_t)end);
+
+    /* The raw stream of 4 bytes, all consumed, its end marked by steps of
+     * no input. */
+    huffman literals, distances;
+    fixed_codes(&literals, &distances);
+    stream *w = new_stream();
+    put_bits(w, 1, 1);
+    put_bits(w, 1, 2);
+    put_literal(w, &literals, 0xf0);
+    put_match(w, &literals, &distances, 258, 1);
+    put_symbol(w, &literals, 256);
+    TEST_REQUIRE_EQ(stream_size(w), (size_t)4);
+    t = begin(LPK_INFLATE_RAW);
+    TEST_REQUIRE(STEP_SAYS("4 bytes into a byte of room", &t, w->bytes, 4, false, room, 1, LPK_NEEDS_ROOM));
+    TEST_REQUIRE_EQ(t.at, (size_t)4);
+    TEST_ASSERT(STEP_SAYS("no input, NULL, marked", &t, NULL, 0, true, room + t.made, 10, LPK_NEEDS_ROOM));
+    TEST_ASSERT(STEP_SAYS("no input, marked again", &t, w->bytes + 4, 0, true, room + t.made, 10, LPK_NEEDS_ROOM));
+    TEST_ASSERT(STEP_SAYS("no input, NULL, not marked", &t, NULL, 0, false, room + t.made, 10, LPK_NEEDS_ROOM));
+    TEST_ASSERT(STEP_SAYS("no input, NULL, marked again, into the room left", &t, NULL, 0, true, room + t.made,
+                          sizeof room - t.made, LPK_DONE));
+    TEST_ASSERT_EQ(t.made, w->out_size);
+    TEST_ASSERT(t.made == 259 && lc_bytes_compare(room, w->out, t.made) == 0);
+    for (int last = 0; last < 2; last++) {
+        for (int own = 1; own >= 0; own--) {
+            t = begin(LPK_INFLATE_RAW);
+            TEST_REQUIRE(STEP_SAYS("4 bytes into a byte of room", &t, w->bytes, 4, false, room, 1, LPK_NEEDS_ROOM));
+            TEST_REQUIRE(STEP_SAYS("no input, NULL, marked", &t, NULL, 0, true, room + t.made, 10, LPK_NEEDS_ROOM));
+            if (!CHECK_MOVES_THE_END(last ? "a byte more, marked" : "a byte more, not marked", &t,
+                                     own ? w->bytes + 4 : untouchable_in, 1, last,
+                                     own ? room + t.made : untouchable_out, 10, own, NULL))
+                break;
+        }
+    }
+
+    /* A mark with no input puts the end where the input consumed is. */
+    t = begin(LPK_INFLATE_GZIP);
+    TEST_REQUIRE(STEP_SAYS("the fixture, not marked", &t, b.data, b.size, false, room, sizeof room,
+                           LPK_NEEDS_INPUT));
+    TEST_REQUIRE_EQ(t.at, b.size);
+    TEST_ASSERT(STEP_SAYS("no input, NULL, not marked", &t, NULL, 0, false, room, sizeof room, LPK_NEEDS_INPUT));
+    TEST_ASSERT(STEP_SAYS("no input, NULL, marked", &t, NULL, 0, true, room, sizeof room, LPK_DONE));
 }
 
 /* A format lpk_inflate_start does not know makes every step fail with

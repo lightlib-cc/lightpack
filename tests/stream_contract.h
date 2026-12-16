@@ -9,9 +9,15 @@
  *
  * A driver fills a stream_contract with what it knows of the stream, zeros
  * in the rest, and after each step calls stream_contract_check with what
- * the step was given and what it did. It marks the end of the input only
- * with a step whose input reaches it. Once a step has failed or ended the
- * stream, it calls one or more steps more and gives each of them to
+ * the step was given and what it did. The first step marked last says
+ * where the input ends, and the checks hold each step after it to that
+ * end. One whose input stops short of it, unmarked, or reaches it, marked
+ * or not, is held to the rest of the contract. One given input past the
+ * end, or marked short of it, must fail with LC_ERR_INVAL, consuming and
+ * producing nothing, with the totals as they were and error_offset 0: it
+ * fails the stream. That it reads and writes no byte is for the driver to
+ * see. Once a step has failed or ended the stream, the driver calls one or
+ * more steps more and gives each of them to
  * stream_contract_check_after_end.
  */
 #ifndef LIGHTPACK_STREAM_CONTRACT_H
@@ -35,7 +41,6 @@ typedef struct {
 
 typedef struct {
     /* The driver's. */
-    uint64_t input_size;        /* of all the stream's input */
     uint64_t max_output;        /* of the options */
     bool     takes_all;         /* LPK_DONE comes only with every byte of the input
                                  * consumed and its end marked, as gzip's does */
@@ -44,20 +49,40 @@ typedef struct {
     uint64_t input_total;       /* consumed so far, as the steps said */
     uint64_t output_total;      /* and produced */
     bool     marked;            /* a step was marked last */
+    uint64_t end;               /* then where the first mark put the input's end */
     stream_step ended;          /* the step that failed or ended the stream */
 } stream_contract;
 
 /* Check one step, which came after the ones checked before. */
 static inline const char *stream_contract_check(stream_contract *c, const stream_step *step) {
+    /* A step that would move the end of the input, later or earlier, is
+     * found in what it was given, before it reads or writes a byte. */
+    if (c->marked) {
+        uint64_t left = c->end - c->input_total;
+        if (step->given > left || (step->last && step->given != left)) {
+            c->ended = *step;
+            if (step->result.error != LC_ERR_INVAL)
+                return step->given > left ? "input past the marked end, and not LC_ERR_INVAL"
+                                          : "a mark short of the marked end, and not LC_ERR_INVAL";
+            if (step->consumed != 0 || step->produced != 0) return "LC_ERR_INVAL, and the step consumed or produced";
+            if (step->input_total != c->input_total || step->output_total != c->output_total)
+                return "LC_ERR_INVAL, and a total changed";
+            if (step->error_offset != 0) return "LC_ERR_INVAL, and error_offset was set";
+            return NULL;
+        }
+    } else if (step->last) {
+        c->marked = true;
+        c->end = c->input_total + step->given;
+    }
+
     if (step->consumed > step->given) return "consumed more than its input";
     if (step->produced > step->room) return "produced more than its room";
     c->input_total += step->consumed;
     c->output_total += step->produced;
-    c->marked = c->marked || step->last;
     if (step->input_total != c->input_total) return "input_total is not the bytes consumed";
     if (step->output_total != c->output_total) return "output_total is not the bytes produced";
     if (c->output_total > c->max_output) return "produced more than max_output";
-    bool at_end = c->marked && c->input_total == c->input_size;
+    bool at_end = c->marked && c->input_total == c->end;
 
     if (step->result.error != 0) {
         c->ended = *step;
