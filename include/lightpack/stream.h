@@ -2,6 +2,7 @@
 #define LIGHTPACK_STREAM_H
 
 #include <lightc/types.h>
+#include <lightpack/version.h>
 
 /*
  * The streaming contract, which every codec of lightpack keeps.

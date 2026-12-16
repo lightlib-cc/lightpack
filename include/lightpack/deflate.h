@@ -2,6 +2,7 @@
 #define LIGHTPACK_DEFLATE_H
 
 #include <lightpack/stream.h>
+#include <lightpack/version.h>
 
 /*
  * Decoding DEFLATE (RFC 1951) and gzip (RFC 1952), as a stream.
