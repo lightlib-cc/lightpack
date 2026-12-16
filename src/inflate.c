@@ -479,9 +479,23 @@ lc_result lpk_inflate_step(lpk_inflate_state *state, const void *input, size_t i
     if (s->mode == MODE_ERROR) return lc_err(s->error);
     if (s->mode == MODE_DONE) return lc_ok(LPK_DONE);
     if (s->mode < MODE_HEADER || s->mode > MODE_ZEROS) return lc_err(LC_ERR_INVAL);
-    /* The last mark is where the stream's input ends, kept for the steps
-     * after this one; a later mark moves it. */
-    if (last_input) s->input_end = s->input_total + input_size;
+    /* The first mark is where the stream's input ends, for the steps after
+     * it. Their input goes up to it at most, and one that is marked must
+     * reach it, which marks the same end. Any other step would move the
+     * end: it fails before it reads or writes a byte, with error_offset
+     * left as it is, and the state fails with it. No step consumes past
+     * input_end, so input_total never passes it, and the input left is
+     * their difference. */
+    if (s->input_end != UINT64_MAX) {
+        const uint64_t left = s->input_end - s->input_total;
+        if (input_size > left || (last_input && input_size != left)) {
+            s->error = LC_ERR_INVAL;
+            s->mode = MODE_ERROR;
+            return lc_err(LC_ERR_INVAL);
+        }
+    } else if (last_input) {
+        s->input_end = s->input_total + input_size;
+    }
 
     /* Room past the limit on the output is no room. output_total never
      * passes the limit, as every byte of it was written into such room. */

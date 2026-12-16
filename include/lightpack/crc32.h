@@ -2,6 +2,7 @@
 #define LIGHTPACK_CRC32_H
 
 #include <lightc/types.h>
+#include <lightpack/version.h>
 
 /*
  * CRC-32, as gzip and zlib compute it.

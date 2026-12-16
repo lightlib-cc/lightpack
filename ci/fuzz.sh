@@ -23,12 +23,14 @@
 #       and the seeds of tests/fuzz/seeds.sh, into the directory OUT, which
 #       it empties first: OUT/corpus gets the inputs it found, OUT/merged
 #       its corpus with them, minimized with -merge=1, OUT/crashes/ any
-#       input that failed, and OUT/fuzz.log the log, whose last lines and
-#       totals it prints. Each ARG is a libFuzzer option, as -dict=FILE,
-#       or a directory of more inputs to start from, as the merged corpus
-#       of an earlier run, which the merge takes in too. When an input failed, it prints the failure's
-#       first line, and in a GitHub Actions run an error annotation that
-#       names the target, and exits 1.
+#       input that failed, in the fuzzing or in the merge, and any that
+#       ran 10 s or more (libFuzzer's slow units), and OUT/fuzz.log and
+#       OUT/merge.log the logs, of which it prints fuzz.log's last lines
+#       and totals. Each ARG is a libFuzzer option, as -dict=FILE, or a
+#       directory of more inputs to start from, as the merged corpus of an
+#       earlier run, which the merge takes in too. When an input failed,
+#       it prints the failure's first line, and in a GitHub Actions run an
+#       error annotation that names the target, and exits 1.
 #
 #   sh ci/fuzz.sh merge NAME [DIR...]
 #       Make the corpus of NAME again: its seeds, its corpus and the inputs
@@ -38,17 +40,22 @@
 # A failure's first line is the first line of the log that is a target's
 # "FUZZ-FAIL: ", a sanitizer's "ERROR: " or UBSan's "runtime error: ". In
 # a GitHub Actions run, check and fuzz also give it as an error annotation
-# that names the target. ASAN_OPTIONS and UBSAN_OPTIONS are the
-# environment's, or else this script's: stack traces for UBSan, and leak
-# checks. The sanitizers print a stack's source lines when they find
-# llvm-symbolizer: on PATH, in ASAN_SYMBOLIZER_PATH, or else in the first
-# /usr/lib/llvm-*/bin, where Ubuntu's LLVM puts it.
+# that names the target. So what check and fuzz print holds a failure's
+# details: the nightly workflow, whose failures stay private, sends it to
+# a file that it keeps with the rest, as its comment says.
+# ASAN_OPTIONS and UBSAN_OPTIONS are the environment's, or else this
+# script's: stack traces for UBSan, and leak checks. The sanitizers print
+# a stack's source lines when they find llvm-symbolizer: on PATH, in
+# ASAN_SYMBOLIZER_PATH, or else in the first /usr/lib/llvm-*/bin, where
+# Ubuntu's LLVM puts it.
 #
 # To fuzz locally, build the lane, then fuzz a target, as for ten minutes,
 # and fold what it found into the committed corpus:
 #   ./configure hosted && ninja
 #   sh ci/fuzz.sh fuzz fuzz_inflate 600 build/fuzz-run/fuzz_inflate
 #   sh ci/fuzz.sh merge fuzz_inflate build/fuzz-run/fuzz_inflate/merged
+# The nightly workflow, .github/workflows/fuzz.yml, leaves such a merged
+# corpus as the artifact fuzz-NAME-RUNNER of each job that passed.
 #
 # To add a target, tests/fuzz/NAME.c, NAME being a word, an underscore and
 # what it tests, as fuzz_inflate, which checks lightpack against zlib:
@@ -180,7 +187,9 @@ fuzz() {
         -artifact_prefix="$out/crashes/" "$out/corpus" "$corpus" "$seeds" "$@" > "$out/fuzz.log" 2>&1
     status=$?
     tail -n 25 "$out/fuzz.log"
-    "$bin" -merge=1 "$out/merged" "$corpus" "$out/corpus" "$@" > "$out/merge.log" 2>&1 ||
+    # An input that fails the merge goes with the others, not to the
+    # current directory.
+    "$bin" -merge=1 -artifact_prefix="$out/crashes/" "$out/merged" "$corpus" "$out/corpus" "$@" > "$out/merge.log" 2>&1 ||
         echo "The merge failed: see $out/merge.log"
     echo "$name: $(find "$out/corpus" -type f | grep -c .) new inputs; the merged corpus holds $(find "$out/merged" -type f | grep -c .), against $(find "$corpus" -type f | grep -c .) in $corpus"
     if [ "$status" -ne 0 ]; then

@@ -2,6 +2,7 @@
 #define LIGHTPACK_DEFLATE_H
 
 #include <lightpack/stream.h>
+#include <lightpack/version.h>
 
 /*
  * Decoding DEFLATE (RFC 1951) and gzip (RFC 1952), as a stream.
@@ -118,7 +119,7 @@ typedef struct {
 
     uint64_t bits;              /* bits read and not yet used, the next lowest */
     uint64_t member_output;     /* bytes of output of the member in progress */
-    uint64_t input_end;         /* where the input marked last ends, or UINT64_MAX */
+    uint64_t input_end;         /* where the first mark put the input's end, or UINT64_MAX */
     uint64_t max_output;        /* the most output_total may be */
     uint32_t bit_count;         /* how many bits bits holds */
     uint32_t mode;              /* what the decoder reads next */
@@ -221,7 +222,10 @@ void lpk_inflate_start(lpk_inflate_state *state, const lpk_inflate_options *opti
  * state->error_offset where it does. The steps have then produced its first
  * max_output bytes, of a match too the part that fits.
  *
- * LC_ERR_INVAL says state was begun with no format lpk_inflate_start knows.
+ * LC_ERR_INVAL says state was begun with no format lpk_inflate_start knows,
+ * or the step was given input past the end of the input that a step
+ * before it marked, or marked another end. It then reads and writes no
+ * byte, and error_offset stays 0.
  *
  * Its work grows with the bytes it consumes and produces and with the
  * block headers among them, for each of which it builds tables of a fixed

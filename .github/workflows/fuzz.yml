@@ -5,13 +5,53 @@ name: Nightly fuzzing
 # glibc, under ASan, UBSan and libFuzzer, and each holds lightpack to an
 # oracle: fuzz_inflate holds the decoder to zlib, and to itself fed in
 # pieces. A job fails when an input crashes, trips ASan or UBSan, or makes
-# its target report a difference from its oracle: its annotation names the
-# target and the failure's first line, and the job's artifact holds the
-# inputs that failed, the log, and the corpus grown by the night, minimized,
-# which `sh ci/fuzz.sh merge NAME DIR` folds into the committed one. Nothing
-# here commits or pushes. ci/fuzz.sh says how a target is fuzzed and added;
+# its target report a difference from its oracle, and also when the fuzzing
+# leaves any input in its crashes/, as libFuzzer does with one that runs
+# 10 s or more. A job that passed leaves as its artifact, fuzz-NAME-RUNNER,
+# the corpus grown by the night, minimized, which `sh ci/fuzz.sh merge NAME
+# DIR` folds into the committed one. Nothing here commits or pushes. ci/fuzz.sh says how a target is fuzzed and added;
 # the jobs take the targets from the hosted_target lines of the tested
 # commit's configure, so a target added there is fuzzed the next night.
+#
+# A failure stays private until its fix is released. The repository is
+# public, and so are a run's logs, summaries, annotations and artifacts,
+# while a failing target is a possible security defect of lightpack's. So
+# nothing a job makes public says more than which target failed, on which
+# arch, and when:
+#
+#   - the steps that run ci/fuzz.sh send all it prints, with libFuzzer's
+#     and the sanitizers' output, to files, and print only that the
+#     target passed, with its runs and the size of its corpus, or that it
+#     failed. ci/fuzz.sh prints a failure's first line, the end of its
+#     log and an annotation, and the steps run the picked commit's copy of
+#     it, of any age, so they keep all of it from the log themselves;
+#   - the summary of a failed job says only that it failed;
+#   - a failing job's one annotation names the target and the arch, and
+#     says where its details are;
+#   - the details, each input that failed, fuzz.log, merge.log, the run
+#     over the corpus, what ci/fuzz.sh printed and the night's corpus, go
+#     only into one tar, encrypted on the runner to the OpenPGP public key
+#     in the repository variable FUZZ_KEY, the artifact
+#     fuzz-NAME-RUNNER.tar.gpg, which only the holder of the secret key can
+#     read. It names no recipient, and no step prints a fingerprint. A
+#     public key is no secret, so a variable holds it;
+#   - without FUZZ_KEY, or with a key gpg cannot encrypt to, a failing job
+#     uploads nothing of its failure, and its annotation says why: the
+#     details are lost, never shown. A job that passed then says so in a
+#     warning, so that the key is set before a night fails.
+#
+# The key: one that the runners' gpg 2.4 can encrypt to, as an ed25519 key
+# with a cv25519 subkey, made once and kept by the maintainer:
+#   gpg --quick-gen-key 'lightpack nightly fuzzing' ed25519 cert never
+#   gpg --quick-add-key FPR cv25519 encr never   # FPR, the fingerprint printed
+#   gpg --armor --export FPR                     # the value of FUZZ_KEY
+# set as a repository variable (Settings, Secrets and variables, Actions,
+# Variables). To read a failure, in a directory outside the tree:
+#   gh run download RUN -n fuzz-NAME-RUNNER.tar.gpg -D DIR
+#   gpg --decrypt DIR/fuzz-NAME-RUNNER.tar.gpg | tar -x -C DIR
+# and run an input of DIR/fuzz-run/NAME/crashes/ in a hosted build of the
+# commit fuzzed. Keep them, and anything that describes the defect, out of
+# the repository and every public place until its fix is released.
 #
 # A night starts where the last one of its target and arch ended: the
 # merged corpus of each run that passes is cached, and the next run starts
@@ -187,6 +227,7 @@ jobs:
       TARGET: ${{ matrix.target }}
       FUZZ_SECONDS: ${{ inputs.seconds || (github.event_name == 'schedule' && '3600' || '600') }}
       OUT: build/fuzz-run/${{ matrix.target }}
+      ARTIFACT: fuzz-${{ matrix.target }}-${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -199,7 +240,8 @@ jobs:
           echo 'Acquire::Retries "3"; Acquire::http::Timeout "30"; Acquire::https::Timeout "30";' |
             sudo tee /etc/apt/apt.conf.d/80-lightpack-ci > /dev/null
           sudo apt-get update
-          sudo apt-get install -y ninja-build clang libclang-rt-18-dev zlib1g-dev
+          # gnupg for the step that seals a failure's details, on either arch.
+          sudo apt-get install -y ninja-build clang libclang-rt-18-dev zlib1g-dev gnupg
       - name: Fewer random bits for AddressSanitizer
         run: sudo sysctl -w vm.mmap_rnd_bits=28
       - name: Describe the runner
@@ -214,8 +256,17 @@ jobs:
           ./configure hosted
           ninja
       # A failure here is of an input that passed when it was committed.
+      # All ci/fuzz.sh prints goes to build/fuzz-run/NAME.check.out, one
+      # of the details: see the comment at the top.
       - name: Run the target over its corpus
-        run: sh ci/fuzz.sh check "build/fuzz/$TARGET"
+        run: |
+          mkdir -p build/fuzz-run
+          if ! sh ci/fuzz.sh check "build/fuzz/$TARGET" > "build/fuzz-run/$TARGET.check.out" 2>&1; then
+            echo "$TARGET failed over its corpus. Its details stay private: the step that seals them says where they are."
+            exit 1
+          fi
+          corpus=tests/fuzz/corpus/${TARGET#*_}
+          echo "$TARGET passed over the $(find "$corpus" -type f ! -name '.*' | wc -l) inputs of $corpus."
       # The newest corpus whose key starts as restore-keys says: key itself
       # is this run's, which nothing has saved yet.
       - name: Restore the last night's corpus
@@ -225,23 +276,41 @@ jobs:
           key: fuzz-corpus-${{ matrix.target }}-${{ matrix.runner }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             fuzz-corpus-${{ matrix.target }}-${{ matrix.runner }}-
+      # All ci/fuzz.sh prints goes to build/fuzz-run/NAME.fuzz.out, and an
+      # input left in crashes/ by a run that passed, as a slow one, fails
+      # the job, so that no such input goes out with the corpus.
       - name: Fuzz
         run: |
-          mkdir -p last-night
+          mkdir -p last-night build/fuzz-run
           echo "The last night's corpus holds $(find last-night -type f | grep -c . || true) inputs."
-          sh ci/fuzz.sh fuzz "$TARGET" "$FUZZ_SECONDS" "$OUT" last-night
-      # libFuzzer's last line, "Done N runs in S second(s)", is missing when
-      # an input failed.
+          if ! sh ci/fuzz.sh fuzz "$TARGET" "$FUZZ_SECONDS" "$OUT" last-night > "build/fuzz-run/$TARGET.fuzz.out" 2>&1 ||
+            [ -n "$(find "$OUT/crashes" -type f 2> /dev/null)" ]; then
+            echo "$TARGET failed. Its details stay private: the step that seals them says where they are."
+            exit 1
+          fi
+          runs=$(sed -n 's/^Done \([0-9][0-9]*\) runs in \([0-9][0-9]*\) second.*/\1 runs in \2 s/p' "$OUT/fuzz.log" | tail -n 1)
+          merged=$(find "$OUT/merged" -type f | wc -l)
+          committed=$(find "tests/fuzz/corpus/${TARGET#*_}" -type f ! -name '.*' | wc -l)
+          echo "$TARGET passed: ${runs:-libFuzzer gave no count of its runs}; its corpus, minimized, holds $merged inputs, against $committed committed."
+      # The summary is public: a failed job's row says only that it failed
+      # (see the comment at the top). libFuzzer's last line, "Done N runs in
+      # S second(s)", gives a passed job's seconds and runs, from which the
+      # target's CPU-hours are counted.
       - name: Summarize
         if: ${{ !cancelled() }}
+        env:
+          JOB_STATUS: ${{ job.status }}
         run: |
-          ran=$(sed -n 's/^Done \([0-9]*\) runs in \([0-9]*\) second.*/\2 | \1/p' "$OUT/fuzz.log" 2>/dev/null | tail -n 1) || ran=
-          merged=$(find "$OUT/merged" -type f 2>/dev/null | grep -c .) || true
-          crashes=$(find "$OUT/crashes" -type f 2>/dev/null | grep -c .) || true
           {
-            echo "| Target | Arch | Commit | Seconds | Inputs run | Merged corpus | Inputs that failed |"
+            echo "| Target | Arch | Commit | Seconds | Inputs run | Merged corpus | Result |"
             echo "| --- | --- | --- | --- | --- | --- | --- |"
-            echo "| $TARGET | $(uname -m) | $(git rev-parse --short HEAD) | ${ran:-stopped | -} | ${merged:-0} | ${crashes:-0} |"
+            if [ "$JOB_STATUS" = success ]; then
+              ran=$(sed -n 's/^Done \([0-9]*\) runs in \([0-9]*\) second.*/\2 | \1/p' "$OUT/fuzz.log" 2>/dev/null | tail -n 1) || ran=
+              merged=$(find "$OUT/merged" -type f 2>/dev/null | grep -c .) || true
+              echo "| $TARGET | $(uname -m) | $(git rev-parse --short HEAD) | ${ran:-- | -} | ${merged:-0} | passed |"
+            else
+              echo "| $TARGET | $(uname -m) | $(git rev-parse --short HEAD) | - | - | - | failed: its details stay private |"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
       # An empty merge, which ci/fuzz.sh says failed, must not take the
       # place of the last night's corpus.
@@ -261,16 +330,113 @@ jobs:
         with:
           path: last-night
           key: fuzz-corpus-${{ matrix.target }}-${{ matrix.runner }}-${{ github.run_id }}-${{ github.run_attempt }}
-      - name: Upload the inputs that failed, the grown corpus and the log
+      # A job that failed: its details, as one tar encrypted to FUZZ_KEY,
+      # or nothing, failing closed, and its one annotation, which names the
+      # target alone. A job that passed: only a check of FUZZ_KEY, so that
+      # a key gpg cannot use is found before a night fails. The key comes
+      # in through env:, and is imported into a GNUPGHOME of the job's own.
+      - name: Seal the details of a failure
+        id: seal
         if: ${{ !cancelled() }}
+        env:
+          JOB_STATUS: ${{ job.status }}
+          FUZZ_KEY: ${{ vars.FUZZ_KEY }}
+        run: |
+          seal=$RUNNER_TEMP/fuzz-seal
+          rm -rf "$seal"
+          mkdir -m 700 "$seal" "$seal/gnupg"
+          export GNUPGHOME=$seal/gnupg
+          trap 'gpgconf --kill all > /dev/null 2>&1 || true' EXIT
+          # The fingerprints of FUZZ_KEY's keys, each one gpg can encrypt
+          # to, or why there are none. gpg's own messages go to a file, as
+          # they name the key's owner.
+          recipients= why=
+          case $FUZZ_KEY in
+            '')
+              why="the repository variable FUZZ_KEY is not set" ;;
+            *'PRIVATE KEY BLOCK'* | *'SECRET KEY BLOCK'*)
+              why="FUZZ_KEY holds a private key, which this job does not import: set it to the public key alone" ;;
+          esac
+          if [ -z "$why" ] && ! command -v gpg > /dev/null 2>&1; then
+            why="gpg is not on the runner"
+          fi
+          if [ -z "$why" ]; then
+            echo "Checking FUZZ_KEY with $(gpg --version | sed -n 1p)."
+            if ! printf '%s\n' "$FUZZ_KEY" | gpg --batch --no-tty --quiet --import > "$seal/gpg.log" 2>&1; then
+              why="gpg cannot import FUZZ_KEY"
+            # Capability E, in capitals on a primary key's line, is an
+            # encryption key that is usable: not expired, not revoked.
+            elif ! recipients=$(gpg --batch --no-tty --with-colons --list-keys 2>> "$seal/gpg.log" |
+                awk -F: '$1 == "pub" { n++; usable = index($12, "E") > 0; want = 1; next }
+                         $1 == "fpr" && want { want = 0; if (usable && $10 ~ /^[0-9A-F]+$/) print $10; else bad = 1 }
+                         END { exit bad || n == 0 }'); then
+              why="FUZZ_KEY holds a key gpg cannot encrypt to, with no encryption key or only one expired or revoked"
+            fi
+          fi
+
+          if [ "$JOB_STATUS" = success ]; then
+            if [ -n "$why" ]; then
+              echo "::warning title=No key for the details of a failure::A fuzz job that fails will keep none of its details, as $why. See the comment at the top of .github/workflows/fuzz.yml."
+            else
+              echo "A failure's details would be encrypted to the key in FUZZ_KEY."
+            fi
+            echo "$TARGET passed: its corpus, minimized, is the artifact $ARTIFACT."
+            echo "clear=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # The details that exist, by their paths under build/.
+          set --
+          for path in "fuzz/$TARGET.check.log" "fuzz-run/$TARGET.check.out" "fuzz-run/$TARGET.fuzz.out" \
+              "fuzz-run/$TARGET/crashes" "fuzz-run/$TARGET/fuzz.log" "fuzz-run/$TARGET/merge.log" "fuzz-run/$TARGET/merged"; do
+            if [ -e "build/$path" ]; then
+              set -- "$@" "$path"
+            fi
+          done
+          if [ $# -eq 0 ]; then
+            echo "The job failed before ci/fuzz.sh ran: there are no details to keep."
+            exit 0
+          fi
+          sealed=$seal/$ARTIFACT.tar.gpg
+          if [ -z "$why" ]; then
+            rcpt=
+            for fpr in $recipients; do
+              rcpt="$rcpt --recipient $fpr"
+            done
+            # The tar goes straight into gpg, so no copy of it in the
+            # clear is left on the runner. --throw-keyids leaves the key's
+            # id out of the file, and no step prints a fingerprint: nothing
+            # public says whose key it is.
+            if ! tar -C build -cf - "$@" 2> "$seal/tar.log" |
+                gpg --batch --no-tty --quiet --trust-model always --throw-keyids $rcpt --output "$sealed" --encrypt 2>> "$seal/gpg.log"; then
+              rm -f "$sealed"
+              why="gpg cannot encrypt to FUZZ_KEY"
+            fi
+          fi
+          if [ -n "$why" ]; then
+            echo "::error title=fuzz $TARGET $(uname -m) failed::Its details were not kept, as $why. See the comment at the top of .github/workflows/fuzz.yml."
+            echo "$TARGET failed, and its details were not kept, as $why."
+            exit 1
+          fi
+          echo "::error title=fuzz $TARGET $(uname -m) failed::Its details are only in the artifact $ARTIFACT.tar.gpg, encrypted to the key in FUZZ_KEY."
+          echo "$TARGET failed. Its details are in the artifact $ARTIFACT.tar.gpg, encrypted to the key in FUZZ_KEY."
+          echo "sealed=true" >> "$GITHUB_OUTPUT"
+      - name: Upload the details of a failure, encrypted
+        if: ${{ !cancelled() && steps.seal.outputs.sealed == 'true' }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: fuzz-${{ matrix.target }}-${{ matrix.runner }}
-          path: |
-            ${{ env.OUT }}/crashes/
-            ${{ env.OUT }}/merged/
-            ${{ env.OUT }}/fuzz.log
-            ${{ env.OUT }}/merge.log
-            build/fuzz/${{ matrix.target }}.check.log
+          name: ${{ env.ARTIFACT }}.tar.gpg
+          path: ${{ runner.temp }}/fuzz-seal/${{ env.ARTIFACT }}.tar.gpg
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+      # Only a job that passed, which leaves no input that failed. The
+      # artifact holds the corpus's inputs at its root.
+      - name: Upload the corpus grown by the night
+        if: ${{ success() && steps.seal.outputs.clear == 'true' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: ${{ env.OUT }}/merged/
           if-no-files-found: warn
           retention-days: 30
