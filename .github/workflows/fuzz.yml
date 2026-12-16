@@ -34,8 +34,7 @@ name: Nightly fuzzing
 #     in the repository variable FUZZ_KEY, the artifact
 #     fuzz-NAME-RUNNER.tar.gpg, which only the holder of the secret key can
 #     read. It names no recipient, and no step prints a fingerprint. A
-#     public key is no secret, and a variable, unlike a secret, is not
-#     given to the workflows of forks;
+#     public key is no secret, so a variable holds it;
 #   - without FUZZ_KEY, or with a key gpg cannot encrypt to, a failing job
 #     uploads nothing of its failure, and its annotation says why: the
 #     details are lost, never shown. A job that passed then says so in a
